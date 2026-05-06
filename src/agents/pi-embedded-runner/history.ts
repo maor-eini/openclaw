@@ -13,13 +13,27 @@ function stripThreadSuffix(value: string): string {
 /**
  * Limits conversation history to the last N user turns (and their associated
  * assistant responses). This reduces token usage for long-running DM sessions.
+ *
+ * Semantics:
+ *   - limit > 0       → keep the last `limit` user-turn groups
+ *   - limit === 0     → drop all messages (full history disable)
+ *   - limit < 0       → no limit (treated the same as undefined)
+ *   - limit undefined → no limit
+ *
+ * The `limit === 0` case is used by the cost-control flow in
+ * `getHistoryLimitFromSessionKey` (see OPENCLAW_HISTORY_LIMIT_OVERRIDE).
+ * It intentionally drops cross-turn tool-result visibility — operators who
+ * need tool chains across turns should set the override to 1 instead.
  */
 export function limitHistoryTurns(
   messages: AgentMessage[],
   limit: number | undefined,
 ): AgentMessage[] {
-  if (!limit || limit <= 0 || messages.length === 0) {
+  if (limit === undefined || limit < 0 || messages.length === 0) {
     return messages;
+  }
+  if (limit === 0) {
+    return [];
   }
 
   let userCount = 0;
@@ -37,15 +51,42 @@ export function limitHistoryTurns(
   return messages;
 }
 
+const HISTORY_LIMIT_OVERRIDE_ENV = "OPENCLAW_HISTORY_LIMIT_OVERRIDE";
+
+function parseHistoryLimitOverride(): number | undefined {
+  const raw = process.env[HISTORY_LIMIT_OVERRIDE_ENV];
+  if (raw === undefined || raw === "") {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return undefined;
+  }
+  return parsed;
+}
+
 /**
  * Extract provider + user ID from a session key and look up dmHistoryLimit.
  * Supports per-DM overrides and provider defaults.
  * For channel/group sessions, uses historyLimit from provider config.
+ *
+ * The OPENCLAW_HISTORY_LIMIT_OVERRIDE env var takes precedence over all
+ * per-channel and per-DM config when set to a non-negative integer. Operators
+ * use this for emergency cost control without rolling new images:
+ *   - "0" = no history (intentionally breaks cross-turn tool chains)
+ *   - "1" = keep last user turn (preserves cross-turn tool-result visibility)
+ *   - "2" or higher = tighter cap than per-channel config
+ * An empty / unset / non-numeric value falls through to the per-channel logic.
  */
 export function getHistoryLimitFromSessionKey(
   sessionKey: string | undefined,
   config: OpenClawConfig | undefined,
 ): number | undefined {
+  const override = parseHistoryLimitOverride();
+  if (override !== undefined) {
+    return override;
+  }
+
   if (!sessionKey || !config) {
     return undefined;
   }
