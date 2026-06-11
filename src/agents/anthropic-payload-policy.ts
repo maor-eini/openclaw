@@ -29,6 +29,11 @@ export type AnthropicPayloadPolicy = {
   serviceTier: AnthropicServiceTier | undefined;
 };
 
+// Anthropic rejects payloads carrying more than 4 cache_control markers; system blocks
+// claim theirs first, trailing user turns receive whatever budget remains.
+const MAX_ANTHROPIC_CACHE_CONTROL_MARKERS = 4;
+const MAX_TRAILING_USER_TURN_CACHE_MARKERS = 2;
+
 function resolveBaseUrlHostname(baseUrl: string): string | undefined {
   try {
     return new URL(baseUrl).hostname;
@@ -110,6 +115,9 @@ function applyAnthropicCacheControlToSystem(
       normalizedBlocks.push({
         ...rest,
         text: split.dynamicSuffix,
+        // Anchor the end of the system segment too, so a request whose transcript bytes
+        // diverged can still resume from the full system prefix instead of only the stable half.
+        cache_control: existingCacheControl ?? cacheControl,
       });
     }
   }
@@ -133,11 +141,25 @@ function stripAnthropicSystemPromptBoundary(system: unknown): void {
   }
 }
 
+function countCacheControlMarkers(blocks: unknown): number {
+  if (!Array.isArray(blocks)) {
+    return 0;
+  }
+  let count = 0;
+  for (const block of blocks) {
+    if (block && typeof block === "object" && (block as Record<string, unknown>).cache_control) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function applyAnthropicCacheControlToMessages(
   messages: unknown,
   cacheControl: AnthropicEphemeralCacheControl,
+  maxUserTurnMarkers: number,
 ): void {
-  if (!Array.isArray(messages) || messages.length === 0) {
+  if (!Array.isArray(messages) || messages.length === 0 || maxUserTurnMarkers < 1) {
     return;
   }
 
@@ -145,12 +167,32 @@ function applyAnthropicCacheControlToMessages(
   if (!lastMessage || typeof lastMessage !== "object") {
     return;
   }
-
-  const record = lastMessage as Record<string, unknown>;
-  if (record.role !== "user") {
+  if ((lastMessage as Record<string, unknown>).role !== "user") {
     return;
   }
 
+  let taggedUserTurns = 0;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || typeof message !== "object") {
+      continue;
+    }
+    const record = message as Record<string, unknown>;
+    if (record.role !== "user") {
+      continue;
+    }
+    applyCacheControlToLastContentBlock(record, cacheControl);
+    taggedUserTurns += 1;
+    if (taggedUserTurns >= maxUserTurnMarkers) {
+      return;
+    }
+  }
+}
+
+function applyCacheControlToLastContentBlock(
+  record: Record<string, unknown>,
+  cacheControl: AnthropicEphemeralCacheControl,
+): void {
   const content = record.content;
   if (Array.isArray(content)) {
     const lastBlock = content[content.length - 1];
@@ -224,8 +266,18 @@ export function applyAnthropicPayloadPolicyToParams(
     return;
   }
 
-  // Preserve Anthropic cache-write scope by only tagging the trailing user turn.
-  applyAnthropicCacheControlToMessages(payloadObj.messages, policy.cacheControl);
+  // Tag the trailing TWO user turns. The newest marker serves intra-run tool-loop hits; the
+  // previous turn's marker is the only prefix the NEXT run can still hit, because the active
+  // turn's content mutates once it becomes historical (inbound metadata / runtime context).
+  const userTurnMarkerBudget = Math.min(
+    MAX_TRAILING_USER_TURN_CACHE_MARKERS,
+    MAX_ANTHROPIC_CACHE_CONTROL_MARKERS - countCacheControlMarkers(payloadObj.system),
+  );
+  applyAnthropicCacheControlToMessages(
+    payloadObj.messages,
+    policy.cacheControl,
+    userTurnMarkerBudget,
+  );
 }
 
 /** @deprecated Anthropic-family provider payload helper; do not use from third-party plugins. */

@@ -161,7 +161,7 @@ describe("anthropic payload policy", () => {
     expectShortEphemeralTextPayload(payload);
   });
 
-  it("splits cached stable system content from uncached dynamic content", () => {
+  it("splits the system boundary and anchors both halves with cache markers", () => {
     const policy = resolveAnthropicPayloadPolicy({
       provider: "anthropic",
       api: "anthropic-messages",
@@ -175,7 +175,7 @@ describe("anthropic payload policy", () => {
 
     expect(payload.system).toEqual([
       textBlock("Stable prefix", { type: "ephemeral", ttl: "1h" }),
-      textBlock("Dynamic lab suffix"),
+      textBlock("Dynamic lab suffix", { type: "ephemeral", ttl: "1h" }),
     ]);
   });
 
@@ -235,5 +235,137 @@ describe("anthropic payload policy", () => {
     applyAnthropicPayloadPolicyToParams(payload, policy);
 
     expect(payload.system).toEqual([textBlock("Stable prefix\nDynamic lab suffix")]);
+  });
+
+  it("tags the last two user turns so the next run can hit the previous turn's cache entry", () => {
+    const policy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      cacheRetention: "long",
+      enableCacheControl: true,
+    });
+    const payload: TestPayload = {
+      system: [
+        {
+          type: "text",
+          text: `Stable prefix${SYSTEM_PROMPT_CACHE_BOUNDARY}Dynamic lab suffix`,
+        },
+      ],
+      messages: [
+        { role: "user", content: "Turn one" },
+        { role: "assistant", content: [{ type: "text", text: "Reply one" }] },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tool_1", content: "done" }],
+        },
+        { role: "assistant", content: [{ type: "text", text: "Reply two" }] },
+        { role: "user", content: [{ type: "text", text: "Turn two" }] },
+      ],
+    };
+
+    applyAnthropicPayloadPolicyToParams(payload, policy);
+
+    expect(payload.system).toEqual([
+      textBlock("Stable prefix", { type: "ephemeral", ttl: "1h" }),
+      textBlock("Dynamic lab suffix", { type: "ephemeral", ttl: "1h" }),
+    ]);
+    expect(payload.messages[0]).toEqual({ role: "user", content: "Turn one" });
+    expect(payload.messages[2]).toEqual({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "tool_1",
+          content: "done",
+          cache_control: { type: "ephemeral", ttl: "1h" },
+        },
+      ],
+    });
+    expect(payload.messages[4]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Turn two", cache_control: { type: "ephemeral", ttl: "1h" } },
+      ],
+    });
+  });
+
+  it("drops the previous-turn marker before exceeding the four-marker payload limit", () => {
+    const policy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      cacheRetention: "long",
+      enableCacheControl: true,
+    });
+    const payload: TestPayload = {
+      system: [
+        { type: "text", text: "One." },
+        { type: "text", text: "Two." },
+        { type: "text", text: "Three." },
+      ],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Turn one" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
+        { role: "user", content: [{ type: "text", text: "Turn two" }] },
+      ],
+    };
+
+    applyAnthropicPayloadPolicyToParams(payload, policy);
+
+    expect(payload.messages[0]).toEqual({
+      role: "user",
+      content: [{ type: "text", text: "Turn one" }],
+    });
+    expect(payload.messages[2]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Turn two", cache_control: { type: "ephemeral", ttl: "1h" } },
+      ],
+    });
+  });
+
+  it("adds no user-turn markers when system blocks consume the full marker budget", () => {
+    const policy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      cacheRetention: "long",
+      enableCacheControl: true,
+    });
+    const payload: TestPayload = {
+      system: [
+        { type: "text", text: "One." },
+        { type: "text", text: "Two." },
+        { type: "text", text: "Three." },
+        { type: "text", text: "Four." },
+      ],
+      messages: [{ role: "user", content: "Hello" }],
+    };
+
+    applyAnthropicPayloadPolicyToParams(payload, policy);
+
+    expect(payload.messages[0]).toEqual({ role: "user", content: "Hello" });
+  });
+
+  it("leaves user turns untagged when the payload does not end on a user turn", () => {
+    const policy = resolveAnthropicPayloadPolicy({
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com/v1",
+      cacheRetention: "long",
+      enableCacheControl: true,
+    });
+    const payload: TestPayload = {
+      system: [{ type: "text", text: "Follow policy." }],
+      messages: [
+        { role: "user", content: "Hello" },
+        { role: "assistant", content: [{ type: "text", text: "Working." }] },
+      ],
+    };
+
+    applyAnthropicPayloadPolicyToParams(payload, policy);
+
+    expect(payload.messages[0]).toEqual({ role: "user", content: "Hello" });
   });
 });
